@@ -135,6 +135,7 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await page.goto(origin + '/queues')
   await page.getByRole('button', { name: '停止本轮', exact: true }).click()
   const byButton = name => page.getByRole('button', { name, exact: true })
+  const tabs = page.getByRole('tablist', { name: '任务中心分区' })
   const checkTrackPrivacy = async scope => {
     const track = scope.getByText('活动策划', { exact: true })
     await track.waitFor()
@@ -166,7 +167,7 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await byButton('核对结果').click()
   await byButton('确认未投').click()
   await byButton('核对结果').waitFor({ state: 'detached' })
-  await byButton('定时计划').click()
+  await tabs.getByRole('tab', { name: '定时计划', exact: true }).click()
   assert.equal(await byButton('调整').count(), 7)
   for (const [index, key] of platforms.entries()) {
     await byButton('调整').nth(index).click()
@@ -196,7 +197,7 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await byButton('配置自动拉取策略').click()
   await page.getByText('自动只读拉取策略').waitFor()
   await byButton('配置自动拉取策略').click()
-  await byButton('执行记录').click()
+  await tabs.getByRole('tab', { name: '执行记录', exact: true }).click()
   assert.equal(await page.locator('a[href*="logId=7"]').count(), 1)
   await page.getByText('采集结束').first().waitFor()
   await page.getByText('AI 接口限流或余额不足，请稍后重试或检查账户额度').waitFor()
@@ -212,7 +213,7 @@ test('任务中心七平台计划、切页、断线、隐私、停止、移出�
   await page.getByText('已重新加入 1 项').waitFor()
   assert.ok(writes.some(w => w.endpoint === '/api/queue-center/analysis/selected' && w.body.action === 'RETRY'))
   assert.deepEqual(nativeDialogs, [], '不应使用原生 window.confirm 阻塞弹窗')
-  await byButton('运行概况').click()
+  await tabs.getByRole('tab', { name: /^运行概况(?:\s*\d+)?$/ }).click()
   // 新增插件尚无前端工作台，仍可展示采集状态，不应串到默认平台或编造方向进度。
   ids.push({ platform: 'demo-eight', snapshot: {
     isRunning: true, currentTriggerSource: 'SCHEDULED', currentProgressMessage: '正在读取公开列表',
