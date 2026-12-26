@@ -25,11 +25,14 @@ const MIN_MODAL_HEIGHT = 420
 type ResizeDirection = 'right' | 'bottom' | 'corner'
 
 function clampModalSize(width: number, height: number): { width: number; height: number } {
-  const maxW = Math.max(MIN_MODAL_WIDTH, window.innerWidth - 24)
-  const maxH = Math.max(MIN_MODAL_HEIGHT, window.innerHeight - 24)
+  const maxW = window.innerWidth - 24
+  const maxH = window.innerHeight - 24
+  // 小屏上桌面最小尺寸可能超过视口，横向拖拽也不应把高度撑满。
+  const minW = Math.min(MIN_MODAL_WIDTH, window.innerWidth * 0.8)
+  const minH = Math.min(MIN_MODAL_HEIGHT, window.innerHeight * 0.8)
   return {
-    width: Math.round(Math.min(maxW, Math.max(MIN_MODAL_WIDTH, width))),
-    height: Math.round(Math.min(maxH, Math.max(MIN_MODAL_HEIGHT, height))),
+    width: Math.round(Math.min(maxW, Math.max(minW, width))),
+    height: Math.round(Math.min(maxH, Math.max(minH, height))),
   }
 }
 
@@ -37,6 +40,7 @@ interface RemoteBrowserModalProps {
   status: RemoteBrowserStatusDto | null
   open: boolean
   minimized?: boolean
+  requestId?: number
   title?: string
   reason?: string
   allowUnavailable?: boolean
@@ -56,6 +60,7 @@ export default function RemoteBrowserModal({
   status,
   open,
   minimized = false,
+  requestId,
   title,
   reason,
   allowUnavailable = false,
@@ -74,15 +79,17 @@ export default function RemoteBrowserModal({
   const [launchingBrowser, setLaunchingBrowser] = useState(false)
   const [launchError, setLaunchError] = useState<string | null>(null)
   const [standbyDismissed, setStandbyDismissed] = useState(false)
-  const [prevOpen, setPrevOpen] = useState(open)
+  const [prevRequest, setPrevRequest] = useState({ open, requestId })
   const [stopError, setStopError] = useState<string | null>(null)
 
-  if (prevOpen !== open) {
-    setPrevOpen(open)
-    if (!open) {
-      setStandbyDismissed(false)
-      setLaunchError(null)
-    }
+  if (prevRequest.open !== open || prevRequest.requestId !== requestId) {
+    setPrevRequest({ open, requestId })
+    setStandbyDismissed(false)
+    setLaunchError(null)
+    setStopError(null)
+    setStoppingStream(false)
+    setLaunchingBrowser(false)
+    setRecheckingStatus(false)
   }
   const panelRef = useRef<HTMLDivElement | null>(null)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
@@ -91,7 +98,8 @@ export default function RemoteBrowserModal({
   const resizeCleanupRef = useRef<(() => void) | null>(null)
   const mountedRef = useRef(true)
   const authPhaseRef = useRef(authPhase)
-  const skipNextCloseSyncRef = useRef(false)
+  const sessionRef = useRef(0)
+  const wasMinimizedRef = useRef(false)
   const togglePrivacyRef = useRef(togglePrivacyMode)
   const onStatusChangeRef = useRef(onStatusChange)
 
@@ -115,14 +123,35 @@ export default function RemoteBrowserModal({
     }
   }, [])
 
+  // 关闭、替换或卸载画布后，旧请求不再更新新画布。
+  useEffect(() => () => {
+    sessionRef.current += 1
+  }, [open, requestId])
+
   const syncRemoteStatus = useCallback(async () => {
     if (!onStatusChangeRef.current) return
     if (!mountedRef.current || authPhaseRef.current !== 'unlocked') return
+    const session = sessionRef.current
     const next = await fetchRemoteBrowserStatus()
-    if (next && mountedRef.current && authPhaseRef.current === 'unlocked') {
-      onStatusChangeRef.current(next)
+    if (next && session === sessionRef.current && mountedRef.current && authPhaseRef.current === 'unlocked') {
+      onStatusChangeRef.current?.(next)
+      return next
     }
   }, [])
+
+  // 胶囊展开和工作台再次打开都走这里。仅在服务端确认已经停流时重建 iframe。
+  useEffect(() => {
+    const restoring = wasMinimizedRef.current && canStream && !minimized
+    wasMinimizedRef.current = canStream && minimized
+    if (!restoring) return
+    let cancelled = false
+    void syncRemoteStatus().then((fresh) => {
+      if (!cancelled && fresh?.available && fresh.streamingActive === false) {
+        setReloadKey((key) => key + 1)
+      }
+    })
+    return () => { cancelled = true }
+  }, [canStream, minimized, syncRemoteStatus])
 
   // 卸载或重连时清理挂载在同源 noVNC iframe 上的键盘监听器
   const detachIframeKeyListener = useCallback(() => {
@@ -258,7 +287,7 @@ export default function RemoteBrowserModal({
     }
   }, [interactiveModalOpen])
 
-  // 弹窗打开建连后及关闭时刷新侧栏投屏状态徽标（「按需」<->「投屏中」）；锁屏/卸载或已手动停流时跳过避免 401 重入与重复请求
+  // 弹窗打开建连后及关闭时刷新侧栏投屏状态徽标（「按需」<->「投屏中」）；锁屏/卸载时跳过避免 401 重入
   useEffect(() => {
     if (!canStream) return
     const timer = window.setTimeout(() => {
@@ -266,10 +295,6 @@ export default function RemoteBrowserModal({
     }, 1800)
     return () => {
       window.clearTimeout(timer)
-      if (skipNextCloseSyncRef.current) {
-        skipNextCloseSyncRef.current = false
-        return
-      }
       if (mountedRef.current && authPhaseRef.current === 'unlocked') {
         void syncRemoteStatus()
       }
@@ -313,16 +338,18 @@ export default function RemoteBrowserModal({
 
   const handleLaunchBrowser = useCallback(async () => {
     if (launchingBrowser) return
+    const session = sessionRef.current
     setLaunchingBrowser(true)
     setLaunchError(null)
     try {
       const result = await launchRemoteBrowserWindow()
+      if (session !== sessionRef.current) return
       await syncRemoteStatus()
-      if (!result.ok && mountedRef.current) {
+      if (!result.ok && session === sessionRef.current && mountedRef.current) {
         setLaunchError(result.message || '打开内置浏览器未成功，请稍后重试')
       }
     } finally {
-      if (mountedRef.current) {
+      if (session === sessionRef.current && mountedRef.current) {
         setLaunchingBrowser(false)
       }
     }
@@ -330,11 +357,12 @@ export default function RemoteBrowserModal({
 
   const handleRecheckStatus = useCallback(async () => {
     if (recheckingStatus) return
+    const session = sessionRef.current
     setRecheckingStatus(true)
     try {
       await syncRemoteStatus()
     } finally {
-      if (mountedRef.current) {
+      if (session === sessionRef.current && mountedRef.current) {
         setRecheckingStatus(false)
       }
     }
@@ -342,19 +370,20 @@ export default function RemoteBrowserModal({
 
   const handleStopStreamAndClose = useCallback(async () => {
     if (stoppingStream) return
+    const session = sessionRef.current
     setStoppingStream(true)
     setStopError(null)
     try {
       const stopped = await stopRemoteBrowserStream()
-      await syncRemoteStatus()
+      if (session !== sessionRef.current) return
       if (!stopped) {
+        void syncRemoteStatus()
         setStopError('停止投屏请求未成功，请检查服务连接后重试，或点击右上角关闭按钮仅收起弹窗。')
         return
       }
-      skipNextCloseSyncRef.current = true
       onClose()
     } finally {
-      setStoppingStream(false)
+      if (session === sessionRef.current) setStoppingStream(false)
     }
   }, [stoppingStream, syncRemoteStatus, onClose])
 
@@ -468,6 +497,7 @@ export default function RemoteBrowserModal({
   }
 
   const idleMinutes = status.idleTimeoutMinutes || 15
+  const streamIdle = status.streamingActive === false
   const sep = status.viewerUrl.includes('?') ? '&' : '?'
   const iframeSrc = `${status.viewerUrl}${sep}_r=${reloadKey}`
   const panelStyle = !fullscreen && customSize
@@ -527,7 +557,7 @@ export default function RemoteBrowserModal({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 max-sm:[&>button]:gap-0 max-sm:[&>button]:px-2">
               {/* 左侧功能组：全部带清晰中文，低误触 */}
               <Button
                 type="button"
@@ -566,38 +596,40 @@ export default function RemoteBrowserModal({
                 停止投屏
               </Button>
 
-              <span aria-hidden="true" className="mx-1 h-4 w-px bg-slate-200 dark:bg-white/10" />
+              <span aria-hidden="true" className="mx-1 hidden h-4 w-px bg-slate-200 dark:bg-white/10 sm:block" />
 
-              {/* 右侧标准窗口控制三联：最小化收起 / 全屏 / 关闭 */}
-              {onMinimizedChange && (
+              <div className="flex items-center gap-1.5">
+                {/* 右侧标准窗口控制三联：最小化收起 / 全屏 / 关闭 */}
+                {onMinimizedChange && (
+                  <button
+                    type="button"
+                    onClick={() => onMinimizedChange(true)}
+                    aria-label="收起远程画布到右下角"
+                    title="临时收起到右下角悬浮条（闲置停流后，展开时自动重连）"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => onMinimizedChange(true)}
-                  aria-label="收起远程画布到右下角"
-                  title="临时收起到右下角悬浮条（保持画布热连接，随时 0 秒展开）"
+                  onClick={() => setFullscreen((f) => !f)}
+                  aria-label={fullscreen ? '退出全屏' : '全屏画布'}
+                  title={fullscreen ? '退出全屏' : '全屏画布'}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
                 >
-                  <Minus className="h-3.5 w-3.5" />
+                  {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setFullscreen((f) => !f)}
-                aria-label={fullscreen ? '退出全屏' : '全屏画布'}
-                title={fullscreen ? '退出全屏' : '全屏画布'}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
-              >
-                {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="关闭远程画布"
-                title="关闭画布窗口（释放前端带宽，后台抓岗不受影响，容器投屏待命 15 分钟）"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="关闭远程画布"
+                  title="关闭画布窗口（释放前端带宽，后台抓岗不受影响，容器投屏待命 15 分钟）"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -655,16 +687,10 @@ export default function RemoteBrowserModal({
                     )}
                   </span>
                   <div className="mt-3 text-sm font-semibold">
-                    {launchingBrowser
-                      ? '正在启动容器内置浏览器...'
-                      : reason
-                      ? '画布隧道已连接 · 正在等待浏览器窗口就绪'
-                      : '画布隧道已连接 · 内置浏览器按需待命中'}
+                    {launchingBrowser ? '正在启动容器内置浏览器...' : '内置浏览器待命中'}
                   </div>
                   <p className="mt-1.5 text-xs leading-5 text-slate-300">
-                    {reason
-                      ? '容器正在拉起开源 Chromium 窗口（通常需 3–8 秒），就绪后本提示会自动消失；如久未弹出可点下方按钮手动打开。'
-                      : '为节省容器内存，内置开源 Chromium 平时处于按需待命状态，点击各平台「去登录 / 开始采集」时会自动打开；您也可以先手动打开专用窗口。'}
+                    可点击下方按钮打开浏览器。如果已在工作台点击「去登录」或「开始采集」，请等待窗口就绪，本提示会自动消失。
                   </p>
                   {launchError && (
                     <div className="mt-3 rounded-lg border border-rose-400/35 bg-rose-500/15 px-3 py-1.5 text-[11.5px] text-rose-200">
@@ -759,7 +785,7 @@ export default function RemoteBrowserModal({
         </div>
       </div>
 
-      {/* 临时收起态右下角悬浮胶囊（保持热连接，点击 0 秒展开） */}
+      {/* 临时收起态右下角悬浮胶囊 */}
       {minimized && (
         <div
           role="region"
@@ -767,12 +793,12 @@ export default function RemoteBrowserModal({
           className="fixed bottom-5 right-5 z-[10045] flex items-center gap-2 rounded-2xl border border-primary/35 bg-white/95 dark:bg-[#161c2a]/95 px-3.5 py-2 shadow-xl backdrop-blur-md"
         >
           <span className="relative flex h-2 w-2 shrink-0">
-            <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${privacyMode ? 'bg-amber-400' : 'bg-emerald-400'}`} />
-            <span className={`relative inline-flex h-2 w-2 rounded-full ${privacyMode ? 'bg-amber-500' : 'bg-emerald-500'}`} />
+            <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${privacyMode || streamIdle ? 'bg-amber-400' : 'bg-emerald-400'}`} />
+            <span className={`relative inline-flex h-2 w-2 rounded-full ${privacyMode || streamIdle ? 'bg-amber-500' : 'bg-emerald-500'}`} />
           </span>
           <MonitorPlay className="h-4 w-4 text-primary shrink-0" />
           <span className="text-xs font-medium text-foreground max-w-[160px] truncate">
-            {privacyMode ? '远程画布 · 已隐私遮蔽' : title || '远程画布 · 保持中'}
+            {privacyMode ? '远程画布 · 已隐私遮蔽' : streamIdle ? '远程画布 · 已停流' : title || '远程画布 · 保持中'}
           </span>
           <Button
             type="button"
@@ -810,7 +836,7 @@ export function RemoteBrowserModalHost({
 }) {
   const { status: authStatus, phase: authPhase } = useAuthLock()
   const [open, setOpen] = useState(false)
-  const [meta, setMeta] = useState<OpenRemoteBrowserDetail>({})
+  const [meta, setMeta] = useState<OpenRemoteBrowserDetail & { requestId?: number }>({})
   const [prevAuthPhase, setPrevAuthPhase] = useState(authPhase)
   const [minimized, setMinimized] = useState(false)
   const activeTokenRef = useRef<string | undefined>(undefined)
@@ -866,7 +892,7 @@ export function RemoteBrowserModalHost({
           pendingOpenSeqRef.current += 1
           detail.handled = true
           activeTokenRef.current = detail.token
-          setMeta(detail)
+          setMeta({ ...detail, requestId: pendingOpenSeqRef.current })
           setMinimized(false)
           setOpen(true)
         }
@@ -886,7 +912,7 @@ export function RemoteBrowserModalHost({
           onStatusChangeRef.current?.(fresh)
           const canOpenFresh = fresh.available || Boolean(detail.allowUnavailable && isRemoteBrowserDegraded(fresh))
           if (canOpenFresh) {
-            setMeta(detail)
+            setMeta({ ...detail, requestId: seq })
             setMinimized(false)
             setOpen(true)
           } else {
@@ -919,6 +945,7 @@ export function RemoteBrowserModalHost({
       status={status}
       open={open}
       minimized={minimized}
+      requestId={meta.requestId}
       title={meta.title}
       reason={meta.reason}
       allowUnavailable={Boolean(meta.allowUnavailable)}
