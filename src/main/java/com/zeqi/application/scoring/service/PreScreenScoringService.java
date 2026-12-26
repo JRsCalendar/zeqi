@@ -1850,13 +1850,17 @@ public class PreScreenScoringService {
     private static final String EN_REMOTE_VERB =
             "(?:support|offer|allow|permit|provide|accept|have|include|enable|consider|adopt|practice|be|become)"
                     + "(?:[ \\t]+(?:or|and)[ \\t]+(?:support|offer|allow|permit|provide|accept|have|include|enable|consider|adopt|practice|be|become))?";
+    // 并列办公方式可共用前置或后置否定，例如 fully remote or hybrid work is not available。
+    private static final String EN_REMOTE_MODE = "(?:" + EN_FULL_REMOTE + "|remote|wfh|hybrid|onsite|on-site)";
+    private static final String EN_REMOTE_NOUNS =
+            "(?:(?:work(?:ing)?|roles?|positions?|jobs?|options?|arrangements?|schedules?|polic(?:y|ies)|modes?|models?|offices?|opportunit(?:y|ies))[ \\t]+){0,2}";
     private static final String EN_REMOTE_TARGET_LEAD =
             "(?:(?:currently|generally|usually|typically|officially|strictly|truly|really|actually)[ \\t]+)*"
                     + "(?:(?:any|a|an|the)[ \\t]+)?"
-                    + "(?:(?:" + EN_FULL_REMOTE + "|remote|wfh|hybrid|onsite|on-site)[ \\t]+(?:or|and)[ \\t]+)?";
+                    + "(?:" + EN_REMOTE_MODE + "[ \\t]+" + EN_REMOTE_NOUNS + "(?:or|and)[ \\t]+)?";
     private static final Pattern EN_PREFIX_NEGATION_PATTERN = Pattern.compile(
             "(?:"
-                    + "\\b(?:not(?![ \\t]+(?:only|just)\\b)|no(?:[ \\t]+longer)?|never|without|rather[ \\t]+than|instead[ \\t]+of)\\b[ \\t]+" + EN_REMOTE_TARGET_LEAD
+                    + "\\b(?:not(?![ \\t]+(?:only|just)\\b)|no(?:[ \\t]+longer)?|neither|nor|never|without|rather[ \\t]+than|instead[ \\t]+of)\\b[ \\t]+" + EN_REMOTE_TARGET_LEAD
                     + "|\\b(?:(?:do|does|did|will|would|can|could|may|might)[ \\t]+not|don't|doesn't|didn't|won't|wouldn't|can't|cannot|couldn't|never|no[ \\t]+longer|unable[ \\t]+to|fail(?:s|ed|ing)?[ \\t]+to|refuse(?:s|d)?[ \\t]+to|decline(?:s|d)?[ \\t]+to)\\b[ \\t]+"
                     + "(?:(?:currently|generally|usually|typically|officially|strictly)[ \\t]+)*"
                     + EN_REMOTE_VERB + "[ \\t]+" + EN_REMOTE_TARGET_LEAD
@@ -1868,7 +1872,8 @@ public class PreScreenScoringService {
                     + ")$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern EN_SUFFIX_NEGATION_PATTERN = Pattern.compile(
-            "^[ \\t]*(?:(?:work(?:ing)?|roles?|positions?|jobs?|options?|arrangements?|schedules?|polic(?:y|ies)|modes?|models?|offices?|opportunit(?:y|ies))[ \\t]+){0,2}"
+            "^[ \\t]*" + EN_REMOTE_NOUNS
+                    + "(?:(?:or|and)[ \\t]+" + EN_REMOTE_MODE + "[ \\t]+" + EN_REMOTE_NOUNS + ")?"
                     + "(?:"
                     + "(?:is|are|will[ \\t]+be|may[ \\t]+be)[ \\t]+(?:currently[ \\t]+|strictly[ \\t]+|explicitly[ \\t]+)?(?:not(?![ \\t]+(?:only|just)\\b)\\b|no[ \\t]+longer\\b|unavailable\\b|unsupported\\b|disallowed\\b|prohibited\\b|denied\\b)"
                     + "|(?:isn't|aren't)(?![ \\t]+(?:only|just)\\b)\\b"
