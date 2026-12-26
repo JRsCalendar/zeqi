@@ -398,10 +398,23 @@ class ScoringPhase1ATest {
         assertEquals(expected, salary.getScore(), salary.getReason());
     }
 
+    @Test
+    void salaryAtDerivedFloorStaysInTheBandBelowExpectedMinimum() {
+        var profile = PreferenceProfileDto.builder().expectedSalaryMinK(24).expectedSalaryMaxK(30).build();
+        var job = new BossJobDataEntity();
+        job.setSalary("19.2K");
+        var evaluation = new PreScreenScoringService(null, null).evaluateSingleBossJob(
+                job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(46.0, salary.getScore(), salary.getReason());
+        assertTrue(salary.getReason().contains("略低于期望下限"), salary.getReason());
+    }
+
     @ParameterizedTest
-    @CsvSource({"7500元/月,8,true", "6000-7999元/月,8,true", "8000元/月,8,false",
-            "23.9万/年·15薪,16,true", "24万/年·15薪,16,false", "面议,8,false"})
-    void salaryFloorUsesAdvertisedMaximumBeforeRounding(String quote, int floor, boolean below) {
+    @CsvSource({"7500元/月,8,7.5K", "6000-7999元/月,8,7.999K", "8000元/月,8,",
+            "23.9万/年·15薪,16,15.933K", "24万/年·15薪,16,", "面议,8,"})
+    void salaryFloorUsesAdvertisedMaximumBeforeRounding(String quote, int floor, String rejectedMax) {
+        boolean below = rejectedMax != null;
         var profile = PreferenceProfileDto.builder().hardFloorSalaryK(floor).hardVetoRules(new HardVetoRules()).build();
         var job = new BossJobDataEntity();
         job.setSalary(quote);
@@ -413,10 +426,16 @@ class ScoringPhase1ATest {
         assertAll(
                 () -> assertEquals(below ? 1 : 0, evaluation.getVetoTriggered(), evaluation.getVetoReasonsJson()),
                 () -> assertEquals(below, reasons.stream().anyMatch(s -> s.contains("底薪红线")), reasons.toString()));
+        if (below) {
+            String expected = "薪资上限(" + rejectedMax + ")低于底薪红线(" + floor + "K)";
+            assertTrue(reasons.contains(expected), reasons.toString());
+            assertTrue(evaluation.getVetoReasonsJson().contains(expected), evaluation.getVetoReasonsJson());
+        }
     }
 
     @ParameterizedTest
-    @CsvSource({"7.5-13.5K,true", "7.4-13K,false", "10-18K,true"})
+    @CsvSource({"7.5-13.5K,true", "7.4-13K,false", "10-18K,true", "9-16.2K,true", "9000-16199元/月,false",
+            "11-19.8万/年·13薪,true", "11-19.7999万/年·13薪,false"})
     void salarySpreadUsesOriginalBounds(String quote, boolean wide) {
         var profile = PreferenceProfileDto.builder().expectedSalaryMinK(10).expectedSalaryMaxK(20).build();
         var job = new BossJobDataEntity();

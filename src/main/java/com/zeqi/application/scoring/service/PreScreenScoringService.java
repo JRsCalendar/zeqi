@@ -1808,7 +1808,10 @@ public class PreScreenScoringService {
 
         // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分
         String spreadNote = "";
-        if (info.minK() > 0 && info.maxK() / info.minK() >= 1.8) {
+        // 与月均分档一样按年薪（元）比较，避免 9-16.2K 或 11-19.8万/年·13薪恰好 1.8 倍却漏判。
+        long minAnnual = Math.round(info.minK() * 1000 * info.months());
+        long maxAnnual = Math.round(info.maxK() * 1000 * info.months());
+        if (minAnnual > 0 && maxAnnual * 5 >= minAnnual * 9) {
             score -= 8.0;
             spreadNote = "；薪资跨度偏宽(" + formatSalaryK(info.minK()) + "-" + formatSalaryK(info.maxK()) + "K)，已折价8分";
         }
