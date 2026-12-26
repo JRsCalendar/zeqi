@@ -29,6 +29,8 @@ import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.sqlite.SQLiteDataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -379,6 +381,50 @@ class ScoringPhase1ATest {
         assertEquals(96.0, stored.getTotalScore());
         assertEquals("S", stored.getGrade());
         verify(mockMapper, times(1)).updateById(stored);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"20K,74", "24万/年,74", "24万/年·13薪,74", "23.9999万/年·13薪,43", "36万/年·13薪,90"})
+    void equivalentAnnualPayUsesTheSameSalaryBand(String quote, double expected) {
+        var rules = new HardVetoRules();
+        rules.setVetoBelowFloorSalary(false);
+        var profile = PreferenceProfileDto.builder().expectedSalaryMinK(20).expectedSalaryMaxK(30)
+                .hardFloorSalaryK(20).hardVetoRules(rules).build();
+        var job = new BossJobDataEntity();
+        job.setSalary(quote);
+        var evaluation = new PreScreenScoringService(null, null).evaluateSingleBossJob(
+                job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(expected, salary.getScore(), salary.getReason());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"7500元/月,8,true", "6000-7999元/月,8,true", "8000元/月,8,false",
+            "23.9万/年·15薪,16,true", "24万/年·15薪,16,false", "面议,8,false"})
+    void salaryFloorUsesAdvertisedMaximumBeforeRounding(String quote, int floor, boolean below) {
+        var profile = PreferenceProfileDto.builder().hardFloorSalaryK(floor).hardVetoRules(new HardVetoRules()).build();
+        var job = new BossJobDataEntity();
+        job.setSalary(quote);
+        job.setJobDescription("负责产品开发");
+        var evaluation = new PreScreenScoringService(null, null).evaluateSingleBossJob(
+                job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var reasons = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                job, profile, Set.of(), Set.of(), Set.of(), Set.of());
+        assertAll(
+                () -> assertEquals(below ? 1 : 0, evaluation.getVetoTriggered(), evaluation.getVetoReasonsJson()),
+                () -> assertEquals(below, reasons.stream().anyMatch(s -> s.contains("底薪红线")), reasons.toString()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"7.5-13.5K,true", "7.4-13K,false", "10-18K,true"})
+    void salarySpreadUsesOriginalBounds(String quote, boolean wide) {
+        var profile = PreferenceProfileDto.builder().expectedSalaryMinK(10).expectedSalaryMaxK(20).build();
+        var job = new BossJobDataEntity();
+        job.setSalary(quote);
+        var evaluation = new PreScreenScoringService(null, null).evaluateSingleBossJob(
+                job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(wide, salary.getReason().contains("跨度偏宽"), salary.getReason());
     }
 
     @Test
@@ -1743,7 +1789,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.4", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.5", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))

@@ -2416,8 +2416,8 @@ public class BossService {
         info.maxK = maxK;
         info.months = range.months();
         // 整数边界仅供兼容展示，中位数和年包保留原始区间的精度。
-        info.medianK = (range.minK() + range.maxK()) / 2.0;
-        info.annualTotal = Math.round(info.medianK * 1000 * info.months);
+        info.medianK = range.medianK();
+        info.annualTotal = range.annualTotal();
         info.annualQuoted = range.annualQuoted();
         return info;
     }
@@ -2425,6 +2425,14 @@ public class BossService {
     public record MonthlySalaryRange(double minK, double maxK, int months, boolean annualQuoted) {
         public MonthlySalaryRange(double minK, double maxK, int months) {
             this(minK, maxK, months, false);
+        }
+
+        public double medianK() {
+            return (minK + maxK) / 2.0;
+        }
+
+        public long annualTotal() {
+            return Math.round(medianK() * 1000 * months);
         }
     }
 

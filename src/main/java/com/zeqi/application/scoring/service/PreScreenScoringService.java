@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -52,7 +53,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.4";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.5";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -876,7 +877,7 @@ public class PreScreenScoringService {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         String jobKey = BossService.buildBossJobKey(job);
         List<String> labels = parseStringList(job.getJobLabels());
-        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+        BossService.MonthlySalaryRange salaryInfo = BossService.parseMonthlySalaryRange(job.getSalary());
 
         // 1. 硬红线判定
         List<String> vetoReasons = evaluateHardVetos(
@@ -1099,7 +1100,7 @@ public class PreScreenScoringService {
     ) {
         if (job == null) return List.of();
         List<String> labels = parseStringList(job.getJobLabels());
-        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+        BossService.MonthlySalaryRange salaryInfo = BossService.parseMonthlySalaryRange(job.getSalary());
         List<String> reasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters, fullDescriptionAvailable);
         if (reasons.isEmpty()
                 && requiresJobDescriptionForAutoDeliver(job, profile, blackJobContents)
@@ -1112,7 +1113,7 @@ public class PreScreenScoringService {
     private static List<String> evaluateHardVetos(
             BossJobDataEntity job,
             List<String> labels,
-            BossService.SalaryInfo salaryInfo,
+            BossService.MonthlySalaryRange salaryInfo,
             PreferenceProfileDto profile,
             Set<String> blackCompanies,
             Set<String> blackJobs,
@@ -1147,8 +1148,8 @@ public class PreScreenScoringService {
             }
         }
         if (rules.isVetoBelowFloorSalary() && profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0) {
-            if (salaryInfo != null && salaryInfo.maxK != null && salaryInfo.maxK < profile.getHardFloorSalaryK()) {
-                reasons.add("薪资上限(" + salaryInfo.maxK + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
+            if (salaryInfo != null && salaryInfo.maxK() < profile.getHardFloorSalaryK()) {
+                reasons.add("薪资上限(" + formatSalaryK(salaryInfo.maxK()) + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
             }
         }
         if (rules.isVetoSingleRest()) {
@@ -1758,11 +1759,11 @@ public class PreScreenScoringService {
 
     private DimensionScore scoreSalaryFit(
             BossJobDataEntity job,
-            BossService.SalaryInfo info,
+            BossService.MonthlySalaryRange info,
             PreferenceProfileDto profile,
             List<String> topReasons
     ) {
-        if (info == null || info.medianK == null) {
+        if (info == null) {
             return unknownDimension(ScoringModels.DIM_SALARY_FIT, "薪资标注为面议或无法解析");
         }
         Integer rawMin = profile.getExpectedSalaryMinK();
@@ -1773,12 +1774,12 @@ public class PreScreenScoringService {
             return unknownDimension(ScoringModels.DIM_SALARY_FIT, "尚未设置期望月薪区间，暂不评价薪资匹配度");
         }
         double minExp = hasMin ? rawMin : 0;
-        double maxExp = hasMax ? Math.max(minExp, rawMax) : Math.max(minExp + 5.0, minExp * 1.4);
+        double maxExp = hasMax ? Math.max(minExp, rawMax) : Math.max(minExp + 5.0, minExp * 7 / 5);
         Integer hardFloor = profile.getHardFloorSalaryK();
-        double floor = hardFloor != null && hardFloor > 0 ? hardFloor : (hasMin ? Math.max(1.0, minExp * 0.8) : 0);
+        double floor = hardFloor != null && hardFloor > 0 ? hardFloor : (hasMin ? Math.max(1.0, minExp * 4 / 5) : 0);
 
-        // 折算月均（把 14/15/16 薪折入等价月薪 K）
-        double effectiveMonthlyK = info.medianK * (info.months != null ? info.months : 12) / 12.0;
+        // 按年包（元）折算月均，避免 24 万 / 13 薪乘回薪数后落在 20K 边界以下。
+        double effectiveMonthlyK = info.annualTotal() / 12_000.0;
         double score;
         String bandNote;
 
@@ -1807,9 +1808,9 @@ public class PreScreenScoringService {
 
         // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分
         String spreadNote = "";
-        if (info.minK != null && info.maxK != null && info.minK > 0 && ((double) info.maxK / info.minK) >= 1.8) {
+        if (info.minK() > 0 && info.maxK() / info.minK() >= 1.8) {
             score -= 8.0;
-            spreadNote = "；薪资跨度偏宽(" + info.minK + "-" + info.maxK + "K)，已折价8分";
+            spreadNote = "；薪资跨度偏宽(" + formatSalaryK(info.minK()) + "-" + formatSalaryK(info.maxK()) + "K)，已折价8分";
         }
 
         double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 100.0));
@@ -1817,10 +1818,18 @@ public class PreScreenScoringService {
         return scoredDimension(ScoringModels.DIM_SALARY_FIT, finalScore, "HIGH", reason);
     }
 
+    private static String formatSalaryK(double value) {
+        return BigDecimal.valueOf(value).setScale(3, RoundingMode.DOWN).stripTrailingZeros().toPlainString();
+    }
+
     private static final String NON_WORK_REMOTE_SUFFIX =
             "(?![ \\t]*(?:进行|参加|完成)?[ \\t]*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))";
+    private static final String CN_FULL_REMOTE =
+            "(?:全|纯|完全|100[ \\t]*[%％])[ \\t]*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX;
+    private static final String EN_FULL_REMOTE = "(?:fully[ -]+|100[ \\t]*%[ \\t]*)remote";
+    // 先消费完整短语，避免从“不支持完全远程办公”中间重新匹配“全远程”而丢失否定词。
     private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
-            "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
+            CN_FULL_REMOTE + "|(?:远程办公|居家办公|远程工作|(?:可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
     private static final Pattern HYBRID_WORK_PATTERN = Pattern.compile(
             "(?<!(?:cloud|multi|plug-in|plugin)-)\\bhybrid\\b(?![ \\t-]+(?:"
                     + "(?:video[ \\t]+)?(?:interview|screening|test|assessment)s?"
@@ -1833,8 +1842,7 @@ public class PreScreenScoringService {
                     + "|event|events|conference|conferences|meeting|meetings|classroom|learning|training"
                     + ")\\b)");
     private static final Pattern FULL_REMOTE_WORK_PATTERN = Pattern.compile(
-            "(?:全|纯|完全|100[ \\t]*[%％])[ \\t]*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
-                    + "|\\b(?:fully[ -]+|100[ \\t]*%[ \\t]*)remote\\b"
+            CN_FULL_REMOTE + "|\\b" + EN_FULL_REMOTE + "\\b"
                     + "(?![ \\t]+(?:video[ \\t]+)?(?:interview|screening|test|assessment|technical[ \\t]+support))");
     private static final String EN_REMOTE_VERB =
             "(?:support|offer|allow|permit|provide|accept|have|include|enable|consider|adopt|practice|be|become)"
@@ -1842,11 +1850,11 @@ public class PreScreenScoringService {
     private static final String EN_REMOTE_TARGET_LEAD =
             "(?:(?:currently|generally|usually|typically|officially|strictly|truly|really|actually)[ \\t]+)*"
                     + "(?:(?:any|a|an|the)[ \\t]+)?"
-                    + "(?:(?:remote|wfh|hybrid|onsite|on-site)[ \\t]+or[ \\t]+)?";
+                    + "(?:(?:" + EN_FULL_REMOTE + "|remote|wfh|hybrid|onsite|on-site)[ \\t]+(?:or|and)[ \\t]+)?";
     private static final Pattern EN_PREFIX_NEGATION_PATTERN = Pattern.compile(
             "(?:"
-                    + "\\b(?:not(?![ \\t]+(?:only|just)\\b)|no|never|without|rather[ \\t]+than|instead[ \\t]+of)\\b[ \\t]+" + EN_REMOTE_TARGET_LEAD
-                    + "|\\b(?:(?:do|does|did|will|would|can|could|may|might)[ \\t]+not|don't|doesn't|didn't|won't|wouldn't|can't|cannot|couldn't|never|unable[ \\t]+to|fail(?:s|ed|ing)?[ \\t]+to|refuse(?:s|d)?[ \\t]+to|decline(?:s|d)?[ \\t]+to)\\b[ \\t]+"
+                    + "\\b(?:not(?![ \\t]+(?:only|just)\\b)|no(?:[ \\t]+longer)?|never|without|rather[ \\t]+than|instead[ \\t]+of)\\b[ \\t]+" + EN_REMOTE_TARGET_LEAD
+                    + "|\\b(?:(?:do|does|did|will|would|can|could|may|might)[ \\t]+not|don't|doesn't|didn't|won't|wouldn't|can't|cannot|couldn't|never|no[ \\t]+longer|unable[ \\t]+to|fail(?:s|ed|ing)?[ \\t]+to|refuse(?:s|d)?[ \\t]+to|decline(?:s|d)?[ \\t]+to)\\b[ \\t]+"
                     + "(?:(?:currently|generally|usually|typically|officially|strictly)[ \\t]+)*"
                     + EN_REMOTE_VERB + "[ \\t]+" + EN_REMOTE_TARGET_LEAD
                     + "|\\b(?:(?:is|are|was|were)[ \\t]+(?:not(?![ \\t]+(?:only|just)\\b)|no[ \\t]+longer)|(?:isn't|aren't|wasn't|weren't)(?![ \\t]+(?:only|just)\\b))\\b[ \\t]+"
@@ -2311,7 +2319,7 @@ public class PreScreenScoringService {
 
     private DimensionScore scoreRoleCoreness(
             BossJobDataEntity job,
-            BossService.SalaryInfo salaryInfo,
+            BossService.MonthlySalaryRange salaryInfo,
             CompanyPeerStats peerStats,
             List<String> topReasons
     ) {
@@ -2334,7 +2342,7 @@ public class PreScreenScoringService {
             notes.add("团队管理层直招(" + hrPos + ")");
         }
 
-        Double percentile = (peerStats != null && salaryInfo != null) ? peerStats.salaryPercentile(salaryInfo.medianK) : null;
+        Double percentile = (peerStats != null && salaryInfo != null) ? peerStats.salaryPercentile(salaryInfo.medianK()) : null;
         if (percentile != null) {
             signalCount++;
             if (percentile >= 0.7) {

@@ -21,6 +21,8 @@ import com.zeqi.worker.wpin.WpinCollector;
 import com.zeqi.worker.zhilian.ZhiLian;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -56,6 +58,32 @@ class CrossPlatformMetadataAndScoringTest {
         job.setLocation("远程");
         assertEquals(90.0, dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, now)
                 .get(ScoringModels.DIM_LOCATION_FIT).getScore());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "We no longer offer fully remote work. On-site only.",
+            "We no longer support hybrid work.",
+            "We do not offer fully remote or hybrid work.",
+            "We don't allow 100% remote or hybrid work.",
+            "不支持完全远程办公，需到岗",
+            "不支持100%远程办公，需到岗",
+            "不提供 100％ 远程工作，需到岗"
+    })
+    void negatedRemoteModesDoNotOverrideAnOnsiteLocation(String text) {
+        var scoring = new PreScreenScoringService(null, null);
+        var profile = PreferenceProfileDto.builder().homeCity("上海").remotePreference("PREFER_REMOTE")
+                .weights(ScoringModels.defaultPresets().getFirst().getWeights()).build();
+        var job = new BossJobDataEntity();
+        job.setEncryptId("onsite");
+        job.setLocation("南宁");
+        job.setJobName("Engineer");
+        job.setJobDescription(text);
+        var location = dimsOf(scoring, ScoringModels.PLATFORM_BOSS, job, profile, LocalDateTime.now())
+                .get(ScoringModels.DIM_LOCATION_FIT);
+        assertAll(
+                () -> assertEquals(26.0, location.getScore(), location.getReason()),
+                () -> assertFalse(PreScreenScoringService.isExplicitlyFullRemote(job)));
     }
 
     @Test
@@ -112,6 +140,9 @@ class CrossPlatformMetadataAndScoringTest {
                 "Hybrid Cloud Engineer，明确全远程办公",
                 "Hybrid App Developer (Fully Remote)",
                 "We do not require relocation and offer fully remote work.",
+                "We no longer require relocation and offer fully remote work.",
+                "We no longer offer hybrid work, but fully remote work is available.",
+                "不支持混合办公，支持完全远程办公",
                 "We do not require relocation. Fully remote work is supported.",
                 "Fully remote is not only allowed but encouraged.",
                 "Not only fully remote, we also provide home office stipend.",
